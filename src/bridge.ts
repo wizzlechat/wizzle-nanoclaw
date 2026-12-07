@@ -47,6 +47,8 @@ const MAX_SECRET_VALUE = 10_000;
 const MAX_AGENT_SECRETS = 64;
 const SECRET_TYPES: SecretType[] = ['generic', 'anthropic', 'openai'];
 const MSG_ID = /^[A-Za-z0-9_-]{1,64}$/;
+// The msgIds passed on most recently, so a send wizzle repeats reaches the agent once.
+const MAX_TAKEN = 1000;
 const MAX_AGENT_ID = 200;
 // NanoClaw refreshes typing every 4 seconds while the agent works; this long without one means it stopped.
 const ACTIVITY_SILENCE_MS = 12_000;
@@ -184,6 +186,8 @@ export class WizzleBridge {
   private readonly silence = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly questionConv = new Map<string, Turn>();
   private readonly holds = new Map<string, string[]>();
+  private readonly taken = new Set<string>();
+  private readonly passing = new Set<string>();
   private agents: HostAgent[] = [];
   private convs: HostConversation[] = [];
   private rooms: HostRoom[] = [];
@@ -228,6 +232,7 @@ export class WizzleBridge {
         (method) => typeof method === 'function',
       ),
       updateBridge: typeof opts.host.updateBridge === 'function',
+      resend: true,
       ...opts.capabilities,
     };
   }
@@ -242,11 +247,7 @@ export class WizzleBridge {
       session: pairing.session,
       persist: pairing.persist,
       log: this.log,
-      onPacket: (plaintext: Uint8Array) => {
-        void this.handlePacket(link, plaintext).catch((err: unknown) => {
-          this.log.error('wizzle: packet handler failed', { err });
-        });
-      },
+      onPacket: (plaintext: Uint8Array) => void this.receive(link, plaintext),
       onFatal: (code: string, message: string) => {
         this.log.error('wizzle: pairing disabled by relay', { pairing: pairing.id, code, message });
         pairing.onFatal?.(code, message);
@@ -391,6 +392,70 @@ export class WizzleBridge {
     const message: ChatMessage = { conv, msgId: randomUUID(), role: 'system', text, format: 'text', at: Date.now() };
     this.broadcast({ t: 'message', message, id: randomUUID() });
     this.wakeWizzle();
+  }
+
+  private async passOn(link: Link, ref: string | undefined, hooks: BridgeHooks, send: { conv: string; msgId: string; text: string; ids: unknown[] }): Promise<void> {
+    const { conv, msgId, text, ids } = send;
+    if (!(await this.knownConv(conv))) {
+      this.fail(link, ref, 'unknown_conv', 'No such conversation');
+      return;
+    }
+    if (conv === SYSTEM_CONV) {
+      this.fail(link, ref, 'read_only', 'No agent is wired to the System conversation');
+      return;
+    }
+    if (await this.inHistory(conv, msgId)) {
+      for (const uploadId of ids) if (typeof uploadId === 'string') this.dropUpload(link, uploadId);
+      return;
+    }
+    // Fresh, because the agent may have been paused from the host CLI since the last catalog.
+    const ownerId = this.convs.find((c) => c.conv === conv)?.agentId;
+    const owner = (await this.refreshAgents()).find((a) => a.id === ownerId);
+    if (owner?.status === 'paused') {
+      this.fail(link, ref, 'paused', `${owner.name} is paused. Resume it to send messages.`);
+      return;
+    }
+    const attachments: InboundAttachment[] = [];
+    for (const uploadId of ids) {
+      const upload = typeof uploadId === 'string' ? link.uploads.get(uploadId) : undefined;
+      if (!upload) {
+        this.fail(link, ref, 'missing_upload', 'Attachment was not uploaded');
+        return;
+      }
+      attachments.push({
+        name: upload.file.name,
+        mimeType: upload.file.mime,
+        size: upload.bytes.length,
+        data: Buffer.from(upload.bytes).toString('base64'),
+      });
+    }
+    for (const uploadId of ids) this.dropUpload(link, uploadId as string);
+    if (text.trim().length === 0 && attachments.length === 0) {
+      this.fail(link, ref, 'empty', 'Nothing to send');
+      return;
+    }
+    const message: InboundText = { id: `wizzle-${randomUUID()}`, msgId, text, ...(attachments.length > 0 && { attachments }) };
+    hooks.onInbound(conv, message);
+    this.take(msgId);
+    // A room expects only the members the message wakes, and the runtime reports those.
+    if (!this.rooms.some((r) => r.conv === conv)) this.expect(conv);
+  }
+
+  // After a restart `taken` is empty and the host's history still holds what was passed on before.
+  // A history that cannot be read lets the send through, since a repeat is better than a lost message.
+  private async inHistory(conv: string, msgId: string): Promise<boolean> {
+    try {
+      const history = await this.host.history(conv, DEFAULT_HISTORY);
+      return history.messages.some((message) => message.role === 'user' && message.msgId === msgId);
+    } catch (err) {
+      this.log.warn('wizzle: history unreadable for a repeat check', { conv, err });
+      return false;
+    }
+  }
+
+  private take(msgId: string): void {
+    this.taken.add(msgId);
+    if (this.taken.size > MAX_TAKEN) this.taken.delete(this.taken.values().next().value as string);
   }
 
   // One push request per link whose wizzle is away; the relay decides whether to push.
@@ -563,7 +628,8 @@ export class WizzleBridge {
     for (const link of this.links.values()) await this.sendCatalog(link);
   }
 
-  private async handlePacket(link: Link, plaintext: Uint8Array): Promise<void> {
+  // A request whose handler throws is answered with an error, so wizzle never waits on it.
+  private async receive(link: Link, plaintext: Uint8Array): Promise<void> {
     let decoded;
     try {
       decoded = decodePacket(plaintext);
@@ -571,8 +637,17 @@ export class WizzleBridge {
       this.log.warn('wizzle: malformed packet from the wizzle app', { err });
       return;
     }
+    const ref = typeof decoded.header.id === 'string' ? decoded.header.id : undefined;
+    try {
+      await this.handlePacket(link, decoded, ref);
+    } catch (err) {
+      this.log.error('wizzle: packet handler failed', { t: decoded.header.t, err });
+      this.fail(link, ref, 'failed', 'The bridge could not complete that request.');
+    }
+  }
+
+  private async handlePacket(link: Link, decoded: ReturnType<typeof decodePacket>, ref: string | undefined): Promise<void> {
     const { header, body } = decoded;
-    const ref = typeof header.id === 'string' ? header.id : undefined;
     const hooks = this.hooks;
     if (!hooks) return;
 
@@ -621,45 +696,18 @@ export class WizzleBridge {
           this.fail(link, ref, 'too_long', `Messages are limited to ${MAX_TEXT_CHARS} characters`);
           return;
         }
-        if (!(await this.knownConv(conv))) {
-          this.fail(link, ref, 'unknown_conv', 'No such conversation');
-          return;
-        }
-        if (conv === SYSTEM_CONV) {
-          this.fail(link, ref, 'read_only', 'No agent is wired to the System conversation');
-          return;
-        }
-        // Fresh, because the agent may have been paused from the host CLI since the last catalog.
-        const ownerId = this.convs.find((c) => c.conv === conv)?.agentId;
-        const owner = (await this.refreshAgents()).find((a) => a.id === ownerId);
-        if (owner?.status === 'paused') {
-          this.fail(link, ref, 'paused', `${owner.name} is paused. Resume it to send messages.`);
-          return;
-        }
-        const attachments: InboundAttachment[] = [];
         const ids = Array.isArray(header.attachments) ? header.attachments : [];
-        for (const uploadId of ids) {
-          const upload = typeof uploadId === 'string' ? link.uploads.get(uploadId) : undefined;
-          if (!upload) {
-            this.fail(link, ref, 'missing_upload', 'Attachment was not uploaded');
-            return;
-          }
-          attachments.push({
-            name: upload.file.name,
-            mimeType: upload.file.mime,
-            size: upload.bytes.length,
-            data: Buffer.from(upload.bytes).toString('base64'),
-          });
-        }
-        for (const uploadId of ids) this.dropUpload(link, uploadId as string);
-        if (text.trim().length === 0 && attachments.length === 0) {
-          this.fail(link, ref, 'empty', 'Nothing to send');
+        // A copy still being checked counts as taken, so two copies arriving together pass on once.
+        if (this.taken.has(msgId) || this.passing.has(msgId)) {
+          for (const uploadId of ids) if (typeof uploadId === 'string') this.dropUpload(link, uploadId);
           return;
         }
-        const message: InboundText = { id: `wizzle-${randomUUID()}`, msgId, text, ...(attachments.length > 0 && { attachments }) };
-        hooks.onInbound(conv, message);
-        // A room expects only the members the message wakes, and the runtime reports those.
-        if (!this.rooms.some((r) => r.conv === conv)) this.expect(conv);
+        this.passing.add(msgId);
+        try {
+          await this.passOn(link, ref, hooks, { conv, msgId, text, ids });
+        } finally {
+          this.passing.delete(msgId);
+        }
         return;
       }
       case 'upload': {

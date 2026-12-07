@@ -369,6 +369,39 @@ test('send msgId is validated and reaches the runtime', async () => {
   t.bridge.stop();
 });
 
+test('a send repeated under its msgId reaches the runtime once, also when only the host history knows it', async () => {
+  const t = await paired();
+  const conv = 'wizzle:agent:g1';
+  t.wizzle.send({ t: 'sync' });
+  assert.equal(((await t.wizzle.nextOf('hello')).header.capabilities as Record<string, boolean>).resend, true);
+  t.wizzle.send({ t: 'send', conv, msgId: 'm1', text: 'once' });
+  t.wizzle.send({ t: 'send', conv, msgId: 'm1', text: 'once' });
+  t.wizzle.send({ t: 'send', conv, msgId: 'h1', text: 'passed on before a restart' });
+  t.wizzle.send({ t: 'send', conv, msgId: 'm2', text: 'next' });
+  await until(() => t.inbound.some((one) => one.message.msgId === 'm2'));
+  assert.deepEqual(
+    t.inbound.map((one) => one.message.msgId),
+    ['m1', 'm2'],
+  );
+  t.bridge.stop();
+});
+
+test('a request whose handler throws is answered with failed under its ref, and a send still goes through', async () => {
+  const built = fakeHost();
+  built.host.history = async () => {
+    throw new Error('disk gone');
+  };
+  const t = await paired(built);
+  const conv = 'wizzle:agent:g1';
+  t.wizzle.send({ t: 'history', conv, id: 'r1' });
+  const failed = await t.wizzle.nextOf('error');
+  assert.equal(failed.header.code, 'failed');
+  assert.equal(failed.header.ref, 'r1');
+  t.wizzle.send({ t: 'send', conv, msgId: 'm1', text: 'still here' });
+  await until(() => t.inbound.length === 1);
+  t.bridge.stop();
+});
+
 test('deliver and notify ask the relay to wake wizzle only while it is away', async () => {
   const t = await paired();
   const conv = 'wizzle:agent:g1';
